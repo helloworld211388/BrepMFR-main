@@ -42,7 +42,7 @@ class CADSynth(Dataset):
         with open(str(root_dir / f"{filelist}"), "r") as f:
             file_list = [x.strip() for x in f.readlines()]
         bin_dir = root_dir / "bin"
-        for x in tqdm(bin_dir.glob(f"*[0-9].bin")):
+        for x in tqdm(bin_dir.glob('**/*.bin')):
             if x.stem in file_list:
                 self.file_paths.append(x)
         print("Done loading {} files".format(len(self.file_paths)))
@@ -95,7 +95,8 @@ class CADSynth(Dataset):
             pyg_graph.centroid = graph.ndata["centroid"].type(torch.float)
         except KeyError:
             print(f"\nError: 'centroid' key not found in ndata for file: {file_path}")
-            pyg_graph.centroid = None
+            num_nodes = graph.num_nodes()
+            pyg_graph.centroid = torch.zeros(num_nodes, 3, dtype=torch.float)
         pyg_graph.curvature = graph.ndata["curvature"].type(torch.int)
         pyg_graph.inner_loops = graph.ndata["inner_loops"].type(torch.float)
         pyg_graph.adj_stats = graph.ndata["adj_stats"].type(torch.float)
@@ -103,7 +104,7 @@ class CADSynth(Dataset):
 
         _, file_extension = os.path.splitext(file_path)
         basename = os.path.basename(file_path).replace(file_extension, "")
-        pyg_graph.data_id = int(basename.split("_")[-1])
+        pyg_graph.data_id = int(basename.split("_")[-2])
 
         if (torch.max(pyg_graph.label_feature) > 24 or torch.max(pyg_graph.label_feature) < 0):
             print(pyg_graph.data_id)
@@ -134,7 +135,7 @@ class CADSynth(Dataset):
             shuffle=shuffle,
             collate_fn=self._collate,
             num_workers=num_workers,
-            drop_last=True,
+            drop_last=False,
             pin_memory=True,
             prefetch_factor=2,
             persistent_workers=False
@@ -151,7 +152,6 @@ class TransferDataset(Dataset):
             num_class=25,
             open_set=0
     ):
-        # --- 代码来源，未做修改 ---
         assert split in ("train", "val", "test")
         source_path = pathlib.Path(root_dir_source)
         target_path = pathlib.Path(root_dir_target)
@@ -160,51 +160,46 @@ class TransferDataset(Dataset):
         self.num_class = num_class
         self.open_set = bool(open_set)
 
+        # 初始化路径列表
         self.source_file_paths = []
         self.target_file_paths = []
-        self._get_filenames(source_path, target_path)
 
-    def _get_filenames(self, source_dir, target_dir):
-        # --- 此方法逻辑未做修改，保持原样 ---
-        if self.split == "train":
-            filelist_s = "s_train.txt"
-            filelist_t = "t_train.txt"
-        elif self.split == "val":
-            filelist_s = "s_val.txt"
-            filelist_t = "t_val.txt"
-        elif self.split == "test":
-            filelist_s = "s_test.txt"
-            filelist_t = "t_test.txt"
+        # 分别为源和目标加载文件名
+        print("--- Loading Source Data ---")
+        self._get_filenames(source_path, split + ".txt", self.source_file_paths)
+        print("--- Loading Target Data ---")
+        self._get_filenames(target_path, split + ".txt", self.target_file_paths)
 
-        print(f"Loading source data...")
-        with open(str(source_dir / f"{filelist_s}"), "r") as f:
-            s_file_list = [x.strip() for x in f.readlines()]
-        for x in tqdm(source_dir.rglob(f"*[0-9].bin")):
-            if x.stem in s_file_list:
-                if (self.open_set):
-                    bin_file = load_graphs(str(x))
-                    face_labels = bin_file[0][0].ndata["f"].type(torch.int)
-                    if (torch.max(face_labels) > self.num_class):
-                        continue
-                self.source_file_paths.append(x)
-        print("Done loading {} files".format(len(self.source_file_paths)))
+    def _get_filenames(self, root_dir, filelist_name, path_list):
+        """
+        从 root_dir 中根据 filelist_name 查找文件，并填充到 path_list 中。
+        """
+        print(f"--- Debugging Data Loading ---")
+        print(f"Root directory: {root_dir}")
+        filelist_path = root_dir / filelist_name
+        print(f"File list path: {filelist_path}")
 
-        print(f"Loading target data...")
-        with open(str(target_dir / f"{filelist_t}"), "r") as f:
-            t_file_list = [x.strip() for x in f.readlines()]
-        for x in tqdm(target_dir.rglob(f"*[0-9].bin")):
-            if x.stem in t_file_list:
-                if (self.open_set):
-                    bin_file = load_graphs(str(x))
-                    face_labels = bin_file[0][0].ndata["f"].type(torch.int)
-                    if (torch.max(face_labels) > self.num_class):
-                        continue
-                self.target_file_paths.append(x)
-        print("Done loading {} files".format(len(self.target_file_paths)))
+        if not filelist_path.exists():
+            print(f"Warning: File list not found at {filelist_path}. Skipping.")
+            return
 
-        if self.split != "test":
-            random.shuffle(self.source_file_paths)
-            random.shuffle(self.target_file_paths)
+        with open(str(filelist_path), "r") as f:
+            file_list = {x.strip() for x in f.readlines()} # 使用集合以提高查找效率
+        print(f"Loaded {len(file_list)} names from {filelist_name}.")
+
+        bin_dir = root_dir / "bin"
+        print(f"Searching for .bin files in: {bin_dir}")
+
+        if not bin_dir.exists():
+            print(f"Warning: Bin directory not found at {bin_dir}. Skipping.")
+            return
+
+        for x in tqdm(bin_dir.glob('**/*.bin')):
+            if x.stem in file_list:
+                path_list.append(x)
+
+        print(f"Done loading {len(path_list)} files.")
+        print(f"--- End Debugging ---")
 
     def load_one_graph(self, file_path):
         graphfile = load_graphs(str(file_path))
@@ -260,7 +255,7 @@ class TransferDataset(Dataset):
 
         _, file_extension = os.path.splitext(file_path)
         basename = os.path.basename(file_path).replace(file_extension, "")
-        pyg_graph.data_id = int(basename.split("_")[-1])
+        pyg_graph.data_id = int(basename.split("_")[-2])
 
         return pyg_graph
 
@@ -304,7 +299,7 @@ class TransferDataset(Dataset):
             shuffle=shuffle,
             collate_fn=self._collate,
             num_workers=num_workers,
-            drop_last=True,
+            drop_last=False,
             pin_memory=True,
             prefetch_factor=2,
             persistent_workers=False

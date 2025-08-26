@@ -381,31 +381,6 @@ class DomainAdapt(pl.LightningModule):
                 feature_file.write("\n")
             feature_file.close()
 
-        # Visualization of the features ------------------------------
-        # # traget
-        # feture_np = node_z_t.detach().cpu().numpy()
-        # json_root = {}
-        # json_root["node_feature"] = feture_np.tolist()
-        # json_root["gt_label"] = label_t_np.tolist()
-        # json_root["pred_label"] = pred_t_np.tolist()
-        # output_path = pathlib.Path("/home/zhang/datasets_segmentation/3_latent_z/target")
-        # file_name = "latent_z_%s.json" % (batch_idx)
-        # binfile_path = os.path.join(output_path, file_name)
-        # with open(binfile_path, 'w', encoding='utf-8') as fp:
-        #     json.dump(json_root, fp, indent=4)
-        #
-        # # source
-        # feture_np = node_z_s.detach().cpu().numpy()
-        # json_root = {}
-        # json_root["node_feature"] = feture_np.tolist()
-        # json_root["gt_label"] = label_t_np.tolist()
-        # json_root["pred_label"] = pred_t_np.tolist()
-        # output_path = pathlib.Path("/home/zhang/datasets_segmentation/3_latent_z/source")
-        # file_name = "latent_z_%s.json" % (batch_idx)
-        # binfile_path = os.path.join(output_path, file_name)
-        # with open(binfile_path, 'w', encoding='utf-8') as fp:
-        #     json.dump(json_root, fp, indent=4)
-        # Visualization of the features ------------------------------
 
     def test_epoch_end(self, outputs):
         pred_t_np = np.array(self.pred_t)

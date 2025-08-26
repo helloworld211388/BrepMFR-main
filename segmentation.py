@@ -3,6 +3,8 @@ import argparse
 import pathlib
 import time
 import torch
+
+
 from pytorch_lightning import Trainer
 from pytorch_lightning.callbacks import ModelCheckpoint
 from pytorch_lightning.loggers import TensorBoardLogger
@@ -16,15 +18,13 @@ from models.modules.utils.macro import *
 
 torch.backends.cudnn.enabled = True
 torch.backends.cudnn.benchmark = True
-# import os
-# os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
 
 parser = argparse.ArgumentParser("BrepMFR Multi-Task Network model")
 parser.add_argument("traintest", choices=("train", "test"), help="Whether to train or test")
 parser.add_argument("--num_classes", type=int, default=25, help="Number of semantic classes")
 # --- 修改开始 ---
 # 1. 为实例分割任务添加类别数量参数
-parser.add_argument("--num_instance_classes", type=int, default=25,
+parser.add_argument("--num_instance_classes", type=int, default=26,
                     help="Number of instance classes. Defaults to num_classes if not specified.")
 # --- 修改结束 ---
 parser.add_argument("--dataset", choices=("cadsynth", "transfer"), default="cadsynth", help="Dataset to train on")

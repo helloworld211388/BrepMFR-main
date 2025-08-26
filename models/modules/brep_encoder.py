@@ -77,7 +77,56 @@ class BrepEncoder(nn.Module):
             hidden_dim=embedding_dim,
             n_layers=num_shared_layers + num_task_specific_layers,  # 总层数用于参数初始化
         )
+        # ======================= [最终调试代码] 检查 GraphNodeFeature 内部维度 (开始) =======================
+        try:
+            gnf = self.graph_node_feature
+            # 手动计算 __init__ 方法中定义的各个编码器输出维度的总和
+            # 注意: 这里的维度分配是基于 hidden_dim = 256 的情况
+            surf_dim = int(embedding_dim * 0.375)
+            centroid_dim = int(embedding_dim * 0.125)
+            adj_stats_dim = int(embedding_dim * 0.125)
+            other_dim = int(embedding_dim * 0.0625)
 
+            # 5个 "other" 特征: face_area, face_type, face_loop, degree, curvature, inner_loops (6个！)
+            # 让我们从代码中直接看：face_area, face_type, face_loop, degree, curvature, inner_loops, adj_stats
+            # x_, face_area_, face_type_, face_loop_, face_degree_, centroid_, curvature_, inner_loops_, adj_stats_ (总共9个)
+            # surf_encoder(x_), face_area_encoder, face_type_encoder, face_loop_encoder, degree_encoder,
+            # centroid_encoder, curvature_encoder, inner_loops_encoder, adj_stats_encoder
+            # 1. surf_encoder -> surf_dim
+            # 2. centroid_encoder -> centroid_dim
+            # 3. adj_stats_encoder -> adj_stats_dim
+            # 4. 其余6个encoder -> other_dim
+
+            # 让我们根据forward中的cat顺序来计算
+            # x_, face_area_, face_type_, face_loop_, face_degree_, centroid_, curvature_, inner_loops_, adj_stats_
+            calculated_total_dim = (
+                    gnf.surf_encoder.fc[-2].out_features +  # surf_dim
+                    gnf.face_area_encoder.linear2.out_features +  # other_dim
+                    gnf.face_type_encoder.embedding_dim +  # other_dim
+                    gnf.face_loop_encoder.embedding_dim +  # other_dim
+                    gnf.degree_encoder.embedding_dim +  # other_dim
+                    gnf.centroid_encoder.linear2.out_features +  # centroid_dim
+                    gnf.curvature_encoder.embedding_dim +  # other_dim
+                    gnf.inner_loops_encoder.linear2.out_features +  # other_dim
+                    gnf.adj_stats_encoder.linear2.out_features  # adj_stats_dim
+            )
+
+            expected_total_dim = gnf.hidden_dim
+
+            print("\n--- [DEBUG] Checking GraphNodeFeature dimensions during initialization ---")
+            print(f"  Expected total dimension (hidden_dim): {expected_total_dim}")
+            print(f"  Calculated sum of feature dimensions: {calculated_total_dim}")
+
+            assert calculated_total_dim == expected_total_dim, \
+                f"致命错误：GraphNodeFeature内部各特征维度之和({calculated_total_dim})与期望的hidden_dim({expected_total_dim})不匹配!"
+
+        except AssertionError as e:
+            print(f"\n\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+            print(f"!!!   维度不匹配 (已定位根本原因)   !!!")
+            print(f"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n")
+            print(f"错误详情 (Error Detail): {e}")
+            raise e
+        # ======================= [最终调试代码] 检查 GraphNodeFeature 内部维度 (结束) =======================
         self.graph_attn_bias = GraphAttnBias(
             dim_node=embedding_dim,
             num_heads=num_attention_heads,
@@ -235,10 +284,10 @@ class BrepEncoder(nn.Module):
             self,
             batch_data,
             perturb=None,
-            last_state_only: bool = False,  # 这个参数在新架构下失去意义，但保留以兼容接口
+            last_state_only: bool = False,
             token_embeddings: Optional[torch.Tensor] = None,
             attn_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:  # --- 修改返回类型 ---
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
 
         padding_mask = batch_data["padding_mask"]
         n_graph, n_node = padding_mask.size()[:2]
@@ -246,8 +295,6 @@ class BrepEncoder(nn.Module):
         if token_embeddings is not None:
             x = token_embeddings
         else:
-            # --- 修改开始 ---
-            # 增加了对新节点属性的接收
             x, x_0 = self.graph_node_feature(batch_data["node_data"],
                                              batch_data["face_area"],
                                              batch_data["face_type"],
@@ -258,13 +305,10 @@ class BrepEncoder(nn.Module):
                                              batch_data["inner_loops"],
                                              batch_data["adj_stats"],
                                              batch_data["padding_mask"])
-            # --- 修改结束 ---
 
         if perturb is not None:
             x[:, 1:, :] += perturb
 
-        # --- 修改开始 ---
-        # 增加了对新图级别属性的接收
         attn_bias = self.graph_attn_bias(batch_data["attn_bias"],
                                          batch_data["spatial_pos"],
                                          batch_data["d2_distance"],
@@ -280,9 +324,7 @@ class BrepEncoder(nn.Module):
                                          batch_data["graph"],
                                          x_0
                                          )
-        # --- 修改结束 ---
 
-        # compute padding mask. This is needed for multi-head attention
         padding_mask_cls = torch.zeros(n_graph, 1, device=padding_mask.device, dtype=padding_mask.dtype)
         padding_mask = torch.cat((padding_mask_cls, padding_mask), dim=1)
 
@@ -293,58 +335,69 @@ class BrepEncoder(nn.Module):
             x = self.quant_noise(x)
 
         if self.emb_layer_norm is not None:
-            x = self.emb_layer_norm(x)  # --- 代码来源，未做修改 ---
+            x = self.emb_layer_norm(x)
 
         x = self.dropout_module(x)
-
-        # B x T x C -> T x B x C
         x = x.transpose(0, 1)
 
-        # --- 修改开始 ---
-        # 重构前向传播逻辑以适应“共享+任务特定”结构
+
+        torch.cuda.synchronize()
 
         # 1. 通过共享编码模块
-        for layer in self.shared_layers:
+        torch.cuda.synchronize()
+        for i, layer in enumerate(self.shared_layers):
+            torch.cuda.synchronize()
             x, _ = layer(
                 x,
                 self_attn_padding_mask=padding_mask,
                 self_attn_mask=attn_mask,
                 self_attn_bias=attn_bias,
             )
-        shared_features = x
+            torch.cuda.synchronize()
+            torch.cuda.synchronize()
 
-        # 2. 从共享特征中提取全局图表示
-        # 在进入任务特定分支之前，先提取全局表示
+        shared_features = x
+        torch.cuda.synchronize()
+
         graph_rep = shared_features[0, :, :]
 
         # 3. 通过任务特定分支
         # 语义分割分支
+        torch.cuda.synchronize()
         semantic_x = shared_features
-        for layer in self.semantic_layers:
+        for i, layer in enumerate(self.semantic_layers):
+            torch.cuda.synchronize()
             semantic_x, _ = layer(
                 semantic_x,
                 self_attn_padding_mask=padding_mask,
                 self_attn_mask=attn_mask,
                 self_attn_bias=attn_bias,
             )
+            torch.cuda.synchronize()
+            torch.cuda.synchronize()
+
         semantic_features = self.tanh(semantic_x)
+        torch.cuda.synchronize()
 
         # 实例分割分支
+        torch.cuda.synchronize()
         instance_x = shared_features
-        for layer in self.instance_layers:
+        for i, layer in enumerate(self.instance_layers):
+            torch.cuda.synchronize()
             instance_x, _ = layer(
                 instance_x,
                 self_attn_padding_mask=padding_mask,
                 self_attn_mask=attn_mask,
                 self_attn_bias=attn_bias,
             )
-        instance_features = self.tanh(instance_x)
+            torch.cuda.synchronize()
+            torch.cuda.synchronize()
 
-        # T x B x C -> B x T x C
+        instance_features = self.tanh(instance_x)
+        torch.cuda.synchronize()
+
         shared_features = shared_features.transpose(0, 1)
         semantic_features = semantic_features.transpose(0, 1)
         instance_features = instance_features.transpose(0, 1)
 
-        # 4. 返回所有需要的特征
         return shared_features, semantic_features, instance_features, graph_rep
-        # --- 修改结束 ---

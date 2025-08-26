@@ -198,7 +198,7 @@ class GraphNodeFeature(nn.Module):
             in_channels=7, output_dims=surf_dim
         )
         self.face_area_encoder = NonLinear(1, other_dim)
-        self.face_type_encoder = nn.Embedding(8, other_dim, padding_idx=0)  # GeomAbs有8种类型
+        self.face_type_encoder = nn.Embedding(9, other_dim, padding_idx=0)  # GeomAbs有9种类型
         self.face_loop_encoder = nn.Embedding(256, other_dim, padding_idx=0)
         self.degree_encoder = nn.Embedding(num_degree, other_dim, padding_idx=0)
 
@@ -209,8 +209,8 @@ class GraphNodeFeature(nn.Module):
         self.curvature_encoder = nn.Embedding(3, other_dim)
         # 3. 内环属性 (N, 2) -> (N, 8)
         self.inner_loops_encoder = NonLinear(2, other_dim)
-        # 4. 邻接面统计 (N, 6) -> (N, 16)
-        self.adj_stats_encoder = NonLinear(6, adj_stats_dim)
+        # 4. 邻接面统计 (N, 18) -> (N, 16)
+        self.adj_stats_encoder = NonLinear(18, adj_stats_dim)
 
         # 全局图标志
         self.graph_token = nn.Embedding(1, hidden_dim)
@@ -378,7 +378,7 @@ class GraphAttnBias(nn.Module):
 
         self.edge_type = edge_type
         if self.edge_type == "multi_hop":
-            self.edge_dis_encoder = nn.Embedding(num_edge_dis * num_heads * num_heads, 1)
+            self.edge_dis_encoder = nn.Parameter(torch.randn(num_edge_dis, num_heads, num_heads))
             self.node_cat = _EdgeConv(
                 edge_feats=num_heads,
                 out_feats=num_heads,
@@ -389,7 +389,10 @@ class GraphAttnBias(nn.Module):
 
     def forward(self, attn_bias, spatial_pos, d2_distance, ang_distance,# 【新增】在这里添加质心距离
                 centroid_distance, edge_data, edge_type, edge_len, edge_ang, edge_conv, edge_path, edge_padding_mask, graph, node_feat):
+
+
         n_graph, n_node = edge_path.size()[:2]
+
 
         graph_attn_bias = attn_bias.clone()
         graph_attn_bias = graph_attn_bias.unsqueeze(1).repeat(1, self.num_heads, 1, 1)
@@ -458,13 +461,14 @@ class GraphAttnBias(nn.Module):
             edge_feat_ = self.node_cat(graph, node_feat, edge_feat)  # [total_edges, n_head]
 
             # edge_input扩充 [total_edges, n_head]->[n_graph, max_node_num, max_node_num, max_dist, n_head]
-            n_edge = edge_padding_mask.size(1)
-            edge_feature = torch.zeros([n_graph, (n_edge + 1), edge_feat_.size(-1)], device=edge_data.device, dtype=edge_data.dtype)
-            edge_feature[edge_pos] = edge_feat_[:][:]  # edge_feature[n_graph, max_edge_num+1, n_head]
+            zero_feature = torch.zeros(1, edge_feat_.size(-1), device=edge_feat_.device, dtype=edge_feat_.dtype)
+            edge_feature_global = torch.cat([zero_feature, edge_feat_], dim=0)
 
             edge_path = edge_path.reshape(n_graph, n_node * n_node * max_dist)
+
+
             dim_0 = torch.arange(n_graph, device=edge_path.device).reshape(n_graph, 1).long()
-            edge_bias = edge_feature[dim_0, edge_path]
+            edge_bias = edge_feature_global[edge_path]
             edge_bias = edge_bias.reshape(n_graph, n_node, n_node, max_dist, self.num_heads)
 
             edge_bias = edge_bias.permute(3, 0, 1, 2, 4).reshape(max_dist, -1, self.num_heads)
@@ -472,12 +476,7 @@ class GraphAttnBias(nn.Module):
             # reshape转为[max_dist, ---, n_head]
 
             # 乘以edge_dis_encoder系数，边特征权重按距离递减，超出max_dist后减为0
-            edge_bias = torch.bmm(
-                edge_bias,
-                self.edge_dis_encoder.weight.reshape(
-                    -1, self.num_heads, self.num_heads
-                )[:max_dist, :, :],
-            )
+            edge_bias = torch.bmm(edge_bias, self.edge_dis_encoder[:max_dist, :, :])
             edge_bias = edge_bias.reshape(
                 max_dist, n_graph, n_node, n_node, self.num_heads
             ).permute(1, 2, 3, 0, 4)  # edge_input[n_graph, max_node_num, max_node_num, max_dist, n_head]

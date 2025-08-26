@@ -8,6 +8,10 @@
 # 中描述的方法，并结合其他先进研究中的特征，提取模型的 B-rep 信息，并将其转换为 DGL
 # 图的格式，最终保存为一个二进制（.bin）文件。
 #
+# 【版本 V4 - 用户修改】:
+#   - 在图构建过程中，跳过所有语义标签为 24, 25, 26 (分别对应平面、圆柱、圆锥) 的面。
+#   - 这些面将不会成为图中的节点，与之相关的边也将被移除。
+#
 # 【版本 V3 新增功能】:
 #   1. 批量并行处理: 支持从指定目录读取所有 STEP 文件，并使用多进程并行处理，
 #      极大地提升了处理大量文件时的效率。
@@ -31,6 +35,7 @@
 #                     --output_dir "path/to/your/output_folder" \
 #                     --num_workers 8
 # ==========================================================================================
+
 
 import os
 import sys
@@ -62,7 +67,8 @@ from OCC.Core.GeomAbs import (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone,
                               GeomAbs_Sphere, GeomAbs_Torus, GeomAbs_BezierSurface,
                               GeomAbs_BSplineSurface, GeomAbs_Line, GeomAbs_Circle,
                               GeomAbs_Ellipse, GeomAbs_Parabola, GeomAbs_Hyperbola,
-                              GeomAbs_BezierCurve, GeomAbs_BSplineCurve)
+                              GeomAbs_BezierCurve, GeomAbs_BSplineCurve, GeomAbs_OffsetSurface,
+                              GeomAbs_SurfaceOfRevolution, GeomAbs_SurfaceOfExtrusion)
 from OCC.Core.gp import gp_Pnt, gp_Vec, gp_Pnt2d, gp_Trsf
 from OCC.Core.Bnd import Bnd_Box
 from OCC.Core.BRepBndLib import brepbndlib
@@ -83,8 +89,10 @@ HISTOGRAM_BINS = 64
 MAX_HOP_DISTANCE = 6
 SPATIAL_POS_MAX = 32
 
+
 # 【新增】为新特征定义的常量
-NUM_ADJ_STATS = 6  # 邻接面统计的特征维度 (平面/圆柱/其他 x 凹/凸)
+NUM_ADJ_STATS = 18  # 邻接面统计的特征维度 (平面/圆柱/其他 x 凹/凸)
+LABELS_TO_SKIP = {24, 25, 26}  # 【新增】定义要跳过的标签集合
 
 
 def normalize_shape(shape: TopoDS_Shape) -> TopoDS_Shape:
@@ -94,7 +102,6 @@ def normalize_shape(shape: TopoDS_Shape) -> TopoDS_Shape:
     bbox = Bnd_Box()
     brepbndlib.Add(shape, bbox)
     if bbox.IsVoid():
-        # print("警告: 无法计算模型的边界盒，返回原始模型。")
         return shape
     xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
     center_x, center_y, center_z = (xmin + xmax) / 2.0, (ymin + ymax) / 2.0, (zmin + zmax) / 2.0
@@ -113,19 +120,43 @@ def normalize_shape(shape: TopoDS_Shape) -> TopoDS_Shape:
     if transformer.IsDone():
         return transformer.Shape()
     else:
-        # print("警告: 归一化变换失败，返回原始模型。")
         return shape
 
 
 def get_surface_type_enum(face: TopoDS_Face) -> int:
+    """
+    获取面的几何类型枚举值。
+    此函数基于 MFTReNet 项目中 graph_extractor.py 的逻辑进行修改
+    返回一个与独热编码向量索引对应的整数ID。
+
+    Args:
+        face (TopoDS_Face): 需要检查的 OpenCASCADE 面对象。
+
+    Returns:
+        int: 代表几何类型的整数ID。
+    """
     surf = BRepAdaptor_Surface(face, True)
     stype = surf.GetType()
-    type_map = {
-        GeomAbs_Plane: 0, GeomAbs_Cylinder: 1, GeomAbs_Cone: 2,
-        GeomAbs_Sphere: 3, GeomAbs_Torus: 4, GeomAbs_BezierSurface: 5,
-        GeomAbs_BSplineSurface: 6,
-    }
-    return type_map.get(stype, 7)
+
+    if stype == GeomAbs_Plane:
+        return 0
+    elif stype == GeomAbs_Cylinder:
+        return 1
+    elif stype == GeomAbs_Cone:
+        return 2
+    elif stype == GeomAbs_Sphere:
+        return 3
+    elif stype == GeomAbs_Torus:
+        return 4
+    elif stype == GeomAbs_SurfaceOfRevolution:
+        return 5
+    elif stype == GeomAbs_SurfaceOfExtrusion:
+        return 6
+    elif stype == GeomAbs_OffsetSurface:
+        return 7
+    else:
+        return 8  # 其他所有类型归为 "Other"
+
 
 
 def get_curve_type_enum(edge: TopoDS_Edge) -> int:
@@ -145,42 +176,44 @@ class BrepDataExtractor:
     它将一个 STEP 模型转换为一个包含丰富几何和拓扑信息的 DGL 图。
     """
 
-    def __init__(self, shape, device='cpu'):
+    def __init__(self, shape, full_feature_labels, device='cpu'):
         if shape.IsNull():
             raise ValueError("输入的 shape 为空，无法进行处理。")
 
-        self.device = device  # 【新增】存储设备信息以供GPU加速使用
+        self.device = device
 
-        # print("正在从原始模型构建实体映射和邻接图...")
-        self.faces = []
-        self.edges = []
-        self.face_map = {}
-        self.edge_map = {}
-        self.original_surface_types = []
-
-        self.shape = shape  # 存储归一化后的模型
-
-        # 【新增】初始化实体分类器，用于后续的内外判断
+        self.shape = shape
         self.solid_classifier = BRepClass3d_SolidClassifier(self.shape)
 
-        self._build_entity_maps(shape)
-        for face in self.faces:
-            self.original_surface_types.append(get_surface_type_enum(face))
+        # 1. 初始构建包含所有面的实体映射
+        self._build_initial_entity_maps(shape)
+
+        # 2. 【新增】根据标签筛选出要保留的面
+        self.valid_original_indices = [i for i, label in enumerate(full_feature_labels) if label not in LABELS_TO_SKIP]
+
+        if not self.valid_original_indices:
+            raise ValueError("根据标签筛选后，没有剩余的有效面。")
+
+        self.original_to_new_face_map = {orig_idx: new_idx for new_idx, orig_idx in
+                                         enumerate(self.valid_original_indices)}
+
+        # 3. 【新增】基于筛选结果，重新构建 self.faces, self.face_map 等核心属性
+        self.faces = [self.all_faces[i] for i in self.valid_original_indices]
+        self.face_map = {face: i for i, face in enumerate(self.faces)}
+        self.original_surface_types = [get_surface_type_enum(face) for face in self.faces]
+
+        # 4. 基于筛选后的面构建邻接图
         self._build_adjacency_graph(shape)
-        # print(f"在模型中找到 {len(self.faces)} 个面和 {len(self.edges)} 条边。")
 
-        # 【新增】预先计算所有面的质心，供后续使用
+        # 5. 预计算筛选后所有面的质心
         self._precompute_face_centroids()
-        # print("实体映射、邻接图及质心计算完成。")
 
-    def _build_entity_maps(self, shape_to_process):
+    def _build_initial_entity_maps(self, shape_to_process):
+        """构建包含模型中所有面和边的初始映射"""
+        self.all_faces = []
         face_explorer = TopExp_Explorer(shape_to_process, TopAbs_FACE)
-        idx = 0
         while face_explorer.More():
-            face = topods.Face(face_explorer.Current())
-            self.faces.append(face)
-            self.face_map[face] = idx
-            idx += 1
+            self.all_faces.append(topods.Face(face_explorer.Current()))
             face_explorer.Next()
 
         edge_explorer = TopExp_Explorer(shape_to_process, TopAbs_EDGE)
@@ -195,22 +228,32 @@ class BrepDataExtractor:
         self.edge_map = {edge_obj: i for i, edge_obj in enumerate(self.edges)}
 
     def _build_adjacency_graph(self, shape_to_process):
+        """【修改】基于筛选后的有效面构建邻接图"""
         solid = Solid(shape_to_process)
         occwl_graph = face_adjacency(solid)
+
         self.nx_graph = nx.Graph()
         self.nx_graph.add_nodes_from(range(len(self.faces)))
         self.adj_map = {i: [] for i in range(len(self.faces))}
-        for u_idx, v_idx, data in occwl_graph.edges(data=True):
-            shared_topo_edge = data['edge'].topods_shape()
-            edge_idx = self.edge_map.get(shared_topo_edge)
-            if edge_idx is not None:
-                if not self.nx_graph.has_edge(u_idx, v_idx):
-                    self.nx_graph.add_edge(u_idx, v_idx, edge_idx=edge_idx)
-                    if v_idx not in self.adj_map[u_idx]: self.adj_map[u_idx].append(v_idx)
-                    if u_idx not in self.adj_map[v_idx]: self.adj_map[v_idx].append(u_idx)
+
+        valid_original_indices_set = set(self.valid_original_indices)
+
+        for u_orig, v_orig, data in occwl_graph.edges(data=True):
+            # 只有当边的两个面都在有效面列表中时，才添加这条边
+            if u_orig in valid_original_indices_set and v_orig in valid_original_indices_set:
+                u_new = self.original_to_new_face_map[u_orig]
+                v_new = self.original_to_new_face_map[v_orig]
+
+                shared_topo_edge = data['edge'].topods_shape()
+                edge_idx = self.edge_map.get(shared_topo_edge)
+
+                if edge_idx is not None and not self.nx_graph.has_edge(u_new, v_new):
+                    self.nx_graph.add_edge(u_new, v_new, edge_idx=edge_idx)
+                    if v_new not in self.adj_map[u_new]: self.adj_map[u_new].append(v_new)
+                    if u_new not in self.adj_map[v_new]: self.adj_map[v_new].append(u_new)
 
     def _precompute_face_centroids(self):
-        """预先计算并存储所有面的质心。"""
+        """预先计算并存储所有筛选后有效面的质心。"""
         self.face_centroids = np.zeros((len(self.faces), 3), dtype=np.float32)
         props = GProp_GProps()
         for i, face in enumerate(self.faces):
@@ -224,7 +267,6 @@ class BrepDataExtractor:
         """
         num_nodes = len(self.faces)
 
-        # print("正在提取面 (节点) 属性...")
         node_data_uv = np.zeros((num_nodes, UV_GRID_SIZE, UV_GRID_SIZE, 7), dtype=np.float32)
         face_types = np.zeros(num_nodes, dtype=np.int32)
         face_areas = np.zeros(num_nodes, dtype=np.float32)
@@ -239,10 +281,9 @@ class BrepDataExtractor:
              face_loops[i], face_adjs[i], face_centroids_data[i, :],
              face_curvatures[i], inner_loop_props[i, :]) = self._extract_face_attributes(i)
 
-        # print("正在提取边属性...")
         num_edges_in_graph = self.nx_graph.number_of_edges()
         src_nodes, dst_nodes = [], []
-
+        edge_idx_map = {data['edge_idx']: new_idx for new_idx, (_, _, data) in enumerate(self.nx_graph.edges(data=True))}
         edge_data_uv = np.zeros((num_edges_in_graph, UV_GRID_SIZE, 7), dtype=np.float32)
         edge_types = np.zeros(num_edges_in_graph, dtype=np.int32)
         edge_lens = np.zeros(num_edges_in_graph, dtype=np.float32)
@@ -267,7 +308,11 @@ class BrepDataExtractor:
         # print("正在提取邻接面分类统计...")
         adj_stats = self._extract_adj_face_stats(edge_convs)
 
-        dgl_graph = dgl.graph((torch.tensor(src_nodes), torch.tensor(dst_nodes)), num_nodes=num_nodes)
+
+
+        # 尝试创建 DGL 图
+        dgl_graph = dgl.graph((torch.tensor(src_nodes, dtype=torch.long), torch.tensor(dst_nodes, dtype=torch.long)), num_nodes=num_nodes)
+
         dgl_graph.ndata['x'] = torch.from_numpy(node_data_uv)
         dgl_graph.ndata['z'] = torch.from_numpy(face_types)
         dgl_graph.ndata['y'] = torch.from_numpy(face_areas)
@@ -287,7 +332,7 @@ class BrepDataExtractor:
 
         # print("正在提取邻近特征...")
         spatial_pos, d2_dist, a3_dist, centroid_dist = self._extract_proximity_features()
-        edge_path = self._extract_edge_paths(MAX_HOP_DISTANCE)
+        edge_path = self._extract_edge_paths(MAX_HOP_DISTANCE, edge_idx_map)
 
         graph_labels = {
             "spatial_pos": torch.from_numpy(spatial_pos).int(),
@@ -384,43 +429,31 @@ class BrepDataExtractor:
         return np.array([num_concave_loops, num_convex_loops], dtype=np.int32)
 
     def _extract_adj_face_stats(self, edge_convs: np.ndarray) -> np.ndarray:
+        """
+        【修改后】提取每个面相邻面的统计信息。
+        特征维度为 18，由 9 种曲面类型 x 2 种凹凸关系 (凹/凸) 构成。
+        """
         num_faces = len(self.faces)
+        # 使用新的 NUM_ADJ_STATS (18) 初始化统计数组
         adj_stats = np.zeros((num_faces, NUM_ADJ_STATS), dtype=np.int32)
         edge_idx_counter = 0
         for u, v, _ in self.nx_graph.edges(data=True):
             conv_type = edge_convs[edge_idx_counter]
-            v_type = self.original_surface_types[v]
-            if v_type == 0:
-                if conv_type == 1:
-                    adj_stats[u, 0] += 1
-                elif conv_type == 2:
-                    adj_stats[u, 1] += 1
-            elif v_type == 1:
-                if conv_type == 1:
-                    adj_stats[u, 2] += 1
-                elif conv_type == 2:
-                    adj_stats[u, 3] += 1
-            else:
-                if conv_type == 1:
-                    adj_stats[u, 4] += 1
-                elif conv_type == 2:
-                    adj_stats[u, 5] += 1
-            u_type = self.original_surface_types[u]
-            if u_type == 0:
-                if conv_type == 1:
-                    adj_stats[v, 0] += 1
-                elif conv_type == 2:
-                    adj_stats[v, 1] += 1
-            elif u_type == 1:
-                if conv_type == 1:
-                    adj_stats[v, 2] += 1
-                elif conv_type == 2:
-                    adj_stats[v, 3] += 1
-            else:
-                if conv_type == 1:
-                    adj_stats[v, 4] += 1
-                elif conv_type == 2:
-                    adj_stats[v, 5] += 1
+
+            # 边的类型必须是凹(1)或凸(2)才进行统计，平滑(3)则忽略
+            if conv_type in [1, 2]:
+                # 更新面 u 的统计信息 (基于邻居 v 的类型)
+                v_type = self.original_surface_types[v]
+                # 计算索引：每个类型占2个槽位(凹/凸)，偏移量由 conv_type 决定
+                # conv_type 为 1 (凹) -> 偏移 0; conv_type 为 2 (凸) -> 偏移 1
+                index_for_u = v_type * 2 + (conv_type - 1)
+                adj_stats[u, index_for_u] += 1
+
+                # 更新面 v 的统计信息 (基于邻居 u 的类型)
+                u_type = self.original_surface_types[u]
+                index_for_v = u_type * 2 + (conv_type - 1)
+                adj_stats[v, index_for_v] += 1
+
             edge_idx_counter += 1
         return adj_stats
 
@@ -562,7 +595,7 @@ class BrepDataExtractor:
             normals_arr = np.vstack([normals_arr, normals_arr[indices_to_repeat]])
         return points_arr, normals_arr
 
-    def _extract_edge_paths(self, max_len):
+    def _extract_edge_paths(self, max_len, edge_idx_map):
         num_faces = len(self.faces)
         try:
             all_paths = dict(nx.all_pairs_shortest_path(self.nx_graph))
@@ -579,7 +612,14 @@ class BrepDataExtractor:
                         u, v = path_nodes[k], path_nodes[k + 1]
                         edge_data = self.nx_graph.get_edge_data(u, v)
                         if edge_data and 'edge_idx' in edge_data:
-                            path_edge_indices.append(edge_data['edge_idx'] + 1)
+                            # ======================= 核心修改点 =======================
+                            # 使用映射来获取新的、局部的边索引
+                            old_idx = edge_data['edge_idx']
+                            new_idx = edge_idx_map.get(old_idx)
+                            if new_idx is not None:
+                                # 同样加1，因为模型似乎期望1-based索引
+                                path_edge_indices.append(new_idx + 1)
+                            # ==========================================================
                     path_len = len(path_edge_indices)
                     edge_paths[i, j, :min(path_len, max_len)] = path_edge_indices[:max_len]
         return edge_paths
@@ -587,7 +627,7 @@ class BrepDataExtractor:
 
 def process_file(file_path, label_dir, output_dir, device):
     """
-    【新增】用于并行处理单个STEP文件的工作函数。
+    【修改】用于并行处理单个STEP文件的工作函数。
     """
     basename = os.path.basename(file_path)
     filename_no_ext = os.path.splitext(basename)[0]
@@ -597,7 +637,6 @@ def process_file(file_path, label_dir, output_dir, device):
 
     try:
         if not os.path.exists(label_file):
-            # print(f"警告: 找不到对应的标签文件 {label_file}，跳过 {basename}")
             return f"Skipped (no label): {basename}"
 
         # 1. 读取和归一化 STEP 文件
@@ -614,40 +653,61 @@ def process_file(file_path, label_dir, output_dir, device):
         with open(label_file, 'r', encoding='utf-8') as f:
             data = json.load(f)
 
-        # --- 修改开始 ---
-        # 检查新的JSON格式是否完整
         if 'cls' not in data or 'seg' not in data:
             raise ValueError(f"JSON文件 {label_file} 的格式不正确，缺少 'cls' 或 'seg' 键。")
 
         feature_labels_dict = data['cls']
-        instance_groups_list = data['seg']  # 获取实例分组列表，例如 [[2, 6, 20], [4], ...]
-        # --- 修改结束 ---
+        instance_groups_list = data['seg']
 
-        # 3. 初始化提取器并传入设备信息
-        extractor = BrepDataExtractor(shape, device=device)
-        num_model_faces = len(extractor.faces)
+        # 3. 创建完整的（未经过滤的）标签列表
+        temp_face_explorer = TopExp_Explorer(shape, TopAbs_FACE)
+        num_original_faces = 0
+        while temp_face_explorer.More():
+            num_original_faces += 1
+            temp_face_explorer.Next()
 
-        # 4. 标签和面数量对齐
-        # --- 修改：准备语义标签 (feature_labels) ---
-        feature_labels = [0] * num_model_faces
+        full_feature_labels = [0] * num_original_faces
         for face_idx_str, label in feature_labels_dict.items():
             face_idx = int(face_idx_str)
-            if face_idx < num_model_faces:
-                feature_labels[face_idx] = label
+            if face_idx < num_original_faces:
+                full_feature_labels[face_idx] = label
 
-        # --- 新增：准备实例标签 (instance_labels) ---
-        # 创建一个长度为面数量的列表，用于存放每个面的实例ID
-        instance_labels = [0] * num_model_faces  # 0 代表不属于任何实例（背景）
-        # 遍历实例分组列表，为每个实例分配一个从1开始的唯一ID
+        # 4. 【修改】初始化提取器，传入完整标签列表以供其内部筛选
+        extractor = BrepDataExtractor(shape, full_feature_labels, device=device)
+        # 检查过滤后的有效面（节点）数量
+        num_nodes_after_filtering = len(extractor.faces)
+        if num_nodes_after_filtering <= 1:
+            return f"Skipped (trivial graph with {num_nodes_after_filtering} nodes): {basename}"
+
+        # 检查过滤后的图中是否还有边存在
+        num_edges_after_filtering = extractor.nx_graph.number_of_edges()
+        if num_edges_after_filtering == 0:
+            return f"Skipped (graph has no edges after filtering): {basename}"
+
+        # 5. 【新增】根据提取器筛选后的有效索引，创建过滤后的标签列表
+        valid_indices = extractor.valid_original_indices
+
+        filtered_feature_labels = [full_feature_labels[i] for i in valid_indices]
+
+        full_instance_labels = [0] * num_original_faces
         for instance_id, face_group in enumerate(instance_groups_list, start=1):
             for face_idx in face_group:
-                if face_idx < num_model_faces:
-                    instance_labels[face_idx] = instance_id
-        # --- 新增结束 ---
+                if face_idx < num_original_faces:
+                    full_instance_labels[face_idx] = instance_id
 
-        # 5. 处理并生成图，传入两种标签
-        # --- 修改：将 instance_labels 传入 process 方法 ---
-        graph, graph_labels = extractor.process(feature_labels, instance_labels)
+        filtered_instance_labels = [full_instance_labels[i] for i in valid_indices]
+        # 1. 获取所有保留下来的、非零的实例ID
+        remaining_instance_ids = sorted(list(set(i for i in filtered_instance_labels if i > 0)))
+
+        # 2. 创建一个从旧ID到新的连续ID（从1开始）的映射
+        #    例如 {2: 1, 5: 2, 29: 3}
+        id_map = {old_id: new_id for new_id, old_id in enumerate(remaining_instance_ids, start=1)}
+
+        # 3. 应用这个映射，生成最终的、ID连续的实例标签列表
+        #    使用 .get(i, 0) 是为了安全处理背景面（ID为0）的情况
+        final_instance_labels = [id_map.get(i, 0) for i in filtered_instance_labels]
+        # 6. 处理并生成图，传入筛选后的标签
+        graph, graph_labels = extractor.process(filtered_feature_labels, final_instance_labels)
 
         try:
             data_id = int(filename_no_ext.split('_')[-1])
@@ -655,7 +715,7 @@ def process_file(file_path, label_dir, output_dir, device):
             data_id = 0
         graph.data_id = data_id
 
-        # 6. 保存结果
+        # 7. 保存结果
         dgl.data.utils.save_graphs(output_file, [graph], graph_labels)
         return f"Success: {basename}"
 
@@ -670,6 +730,8 @@ def main():
     parser.add_argument("-o", "--output_dir", required=True, help="用于存储输出.bin文件的文件夹路径。")
     parser.add_argument("-n", "--num_workers", type=int, default=cpu_count(),
                         help=f"用于并行处理的进程数 (默认为: {cpu_count()})。")
+    parser.add_argument("-t", "--gene_test", type=bool, default=False,
+                        help=f"用于判断是不是测试生成数据集。")
     args = parser.parse_args()
 
     try:
@@ -690,7 +752,6 @@ def main():
 
     os.makedirs(args.output_dir, exist_ok=True)
 
-    # 1. 搜集所有待处理文件
     all_step_files = glob.glob(os.path.join(args.input_dir, "*.stp")) + \
                      glob.glob(os.path.join(args.input_dir, "*.step"))
 
@@ -698,48 +759,79 @@ def main():
         print("错误: 在输入目录中未找到任何 .stp 或 .step 文件。")
         return
 
-    print(f"在输入目录中总共发现 {len(all_step_files)} 个 STEP 文件。")
-
-    # 【新增】检查已存在的 .bin 文件，并从待处理列表中移除
-    print("正在检查输出目录中已存在的 .bin 文件...")
-    step_files_to_process = []
+    # 步骤 1: 找出所有未处理过的文件，作为候选列表
+    unprocessed_files = []
     for file_path in all_step_files:
         basename = os.path.basename(file_path)
         filename_no_ext = os.path.splitext(basename)[0]
         output_file = os.path.join(args.output_dir, filename_no_ext + ".bin")
         if not os.path.exists(output_file):
-            step_files_to_process.append(file_path)
+            unprocessed_files.append(file_path)
 
-    num_skipped = len(all_step_files) - len(step_files_to_process)
-    if num_skipped > 0:
-        print(f"检查完成。{num_skipped} 个文件因其对应的 .bin 文件已存在而被跳过。")
+    print(f"在输入目录中总共发现 {len(all_step_files)} 个 STEP 文件。")
+    print(f"其中 {len(unprocessed_files)} 个是尚未处理的新文件。")
 
-    # 后续操作都基于过滤后的文件列表
-    step_files = step_files_to_process
+    # 步骤 2: 根据模式决定最终要处理的文件列表
+    if args.gene_test:
+        TARGET_FILE_COUNT = 5000
+        print(f"测试模式已启用：目标是直到输出文件夹下有 {TARGET_FILE_COUNT} 个输出文件或输入文件夹的输入已经全部使用完。")
 
-    # 如果过滤后没有文件，则直接退出
-    if not step_files:
-        print("所有文件均已处理过，任务结束。")
-        return
+        # The 'unprocessed_files' list is already populated with all files that don't have a corresponding .bin file.
+        # We will iterate until this list is empty or the target file count is reached.
+        results_aggregator = []
 
-    print(f"当前剩余 {len(step_files)} 个待处理的文件。")
+        while unprocessed_files:
+            # At the start of each batch cycle, check the number of files in the output directory.
+            current_bin_count = len(glob.glob(os.path.join(args.output_dir, "*.bin")))
+            if current_bin_count >= TARGET_FILE_COUNT:
+                print(f"\n目标达成：输出文件夹中已有 {current_bin_count} 个文件。任务结束。")
+                break
+            
+            # Determine the batch of files to process in this iteration.
+            # Using a fixed batch size can be efficient. Let's use num_workers * 4 as a heuristic.
+            batch_size = min(len(unprocessed_files), args.num_workers * 4 if args.num_workers > 0 else 8)
+            batch_to_process = unprocessed_files[:batch_size]
 
+            # Remove the selected batch from the list of unprocessed files.
+            unprocessed_files = unprocessed_files[batch_size:]
 
+            print(f"\n--- 输出: {current_bin_count}/{TARGET_FILE_COUNT} | 队列剩余: {len(unprocessed_files)} | 本轮处理: {len(batch_to_process)} ---")
 
-    # 3. 使用多进程池进行并行处理
-    process_func = partial(process_file, label_dir=args.label_dir, output_dir=args.output_dir, device=device)
+            process_func = partial(process_file, label_dir=args.label_dir, output_dir=args.output_dir, device=device)
+            with Pool(processes=args.num_workers) as pool:
+                # Process the current batch and show progress.
+                batch_results = list(tqdm(pool.imap(process_func, batch_to_process), total=len(batch_to_process),
+                                          desc=f"进度 (目标 {TARGET_FILE_COUNT})"))
+            
+            results_aggregator.extend(batch_results)
+        
+        # After the loop, add a final check message if the input ran out before reaching the target
+        if not unprocessed_files and len(glob.glob(os.path.join(args.output_dir, "*.bin"))) < TARGET_FILE_COUNT:
+             print(f"\n已处理完所有输入文件，但未达到 {TARGET_FILE_COUNT} 的目标。")
 
-    with Pool(processes=args.num_workers) as pool:
-        results = list(tqdm(pool.imap(process_func, step_files), total=len(step_files), desc="总体进度"))
+        results = results_aggregator
 
+    else:
+        # 普通模式：一次性处理所有新文件
+        print("普通模式：将处理所有新发现的文件。")
+        if not unprocessed_files:
+            print("没有待处理的新文件，任务结束。")
+            return
+
+        print(f"本次任务将处理 {len(unprocessed_files)} 个文件。")
+        process_func = partial(process_file, label_dir=args.label_dir, output_dir=args.output_dir, device=device)
+        with Pool(processes=args.num_workers) as pool:
+            results = list(
+                tqdm(pool.imap(process_func, unprocessed_files), total=len(unprocessed_files), desc="总体进度"))
+
+    # 最终结果统计
     print("-------------------------------------------------")
-    print("处理完成。")
-
+    print("所有处理完成。")
     success_count = sum(1 for r in results if r.startswith("Success"))
     skipped_count = sum(1 for r in results if r.startswith("Skipped"))
     failed_count = sum(1 for r in results if r.startswith("Failed"))
 
-    print(f"成功: {success_count}, 失败: {failed_count}, 跳过 (无标签): {skipped_count}")
+    print(f"总成功: {success_count}, 总失败: {failed_count}, 总跳过: {skipped_count}")
 
     if failed_count > 0:
         print("\n失败文件详情:")

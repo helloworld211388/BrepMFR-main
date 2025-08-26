@@ -63,10 +63,10 @@ if __name__ == "__main__":
     # TARGET_FOLDER_PATH = './my_project' # 相对路径，表示当前目录下的 my_project 文件夹
     # TARGET_FOLDER_PATH = 'C:/Users/YourName/Documents/MyProject' # Windows 绝对路径
     # TARGET_FOLDER_PATH = '/home/user/my_project' # Linux/Mac 绝对路径
-    TARGET_FOLDER_PATH = 'C:\\Users\\MR\\Desktop\\BrepMFR-main\\newcode'  # <--- 修改这里！ './' 表示当前文件夹
+    TARGET_FOLDER_PATH = './'  # <--- 修改这里！ './' 表示当前文件夹
 
     # --- 输出文件名，可以自定义 ---
-    OUTPUT_FILENAME = "revise_code.txt"
+    OUTPUT_FILENAME = "brepmfr-code.txt"
 
     # --- 自动获取脚本自身的文件名以进行排除 ---
     # 如果此脚本是通过pyinstaller等工具打包成exe的，则下面的逻辑需要调整

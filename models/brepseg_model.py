@@ -5,11 +5,10 @@ from torch import nn
 import torch.nn.functional as F
 import numpy as np
 
-# --- 修改开始 ---
-# 导入修改后的编码器和新建的门控网络
+
 from .modules.brep_encoder import BrepEncoder
-from .modules.gating_network import GatingNetwork
-# --- 修改结束 ---
+from .modules.attention_fusion import AttentionFusion
+
 
 from .modules.utils.macro import *
 
@@ -51,28 +50,7 @@ class NonLinearClassifier(nn.Module):
         return x
 
 
-def CrossEntropyLoss(label, predict_prob, class_level_weight=None, instance_level_weight=None, epsilon=1e-12):
-    # --- 该辅助函数未做修改，保持原样 ---
-    # 注意：为了与Pytorch标准的CrossEntropyLoss行为一致，这里的predict_prob应该是logits
-    predict_prob = F.log_softmax(predict_prob, dim=-1)  # 将logits转换为log-probabilities
-    N, C = label.size()
-    N_, C_ = predict_prob.size()
-    assert N == N_ and C == C_, 'fatal error: dimension mismatch!'
-    if class_level_weight is None:
-        class_level_weight = 1.0
-    else:
-        if len(class_level_weight.size()) == 1:
-            class_level_weight = class_level_weight.view(1, class_level_weight.size(0))
-        assert class_level_weight.size(1) == C, 'fatal error: dimension mismatch!'
-    if instance_level_weight is None:
-        instance_level_weight = 1.0
-    else:
-        if len(instance_level_weight.size()) == 1:
-            instance_level_weight = instance_level_weight.view(instance_level_weight.size(0), 1)
-        assert instance_level_weight.size(0) == N, 'fatal error: dimension mismatch!'
 
-    ce = -label * predict_prob
-    return torch.sum(instance_level_weight * ce * class_level_weight) / float(N)
 
 
 class Attention(nn.Module):
@@ -101,10 +79,11 @@ class MultiTaskBrepNet(pl.LightningModule):
         self.num_semantic_classes = args.num_classes
         # 假设实例分割任务的类别数也通过args传入，如果未提供则默认与语义类别数相同
         self.num_instance_classes = getattr(args, 'num_instance_classes', args.num_classes)
-
+        # 【新增】定义正交正则化损失的权重
+        self.ortho_loss_weight = 0.1  # 这是一个可调节的超参数
         # 1. 实例化修改后的“共享+任务特定”编码器
         self.brep_encoder = BrepEncoder(
-            num_degree=128,
+            num_degree=512,
             num_spatial=64,
             num_edge_dis=64,
             edge_type="multi_hop",
@@ -125,8 +104,8 @@ class MultiTaskBrepNet(pl.LightningModule):
             activation_fn="gelu",
         )
 
-        # 2. 实例化门控网络
-        self.gating_network = GatingNetwork(embedding_dim=args.dim_node)
+        # 2. 实例化注意力融合网络
+        self.attention_fusion = AttentionFusion(embedding_dim=args.dim_node)
 
         # 3. 为每个任务实例化独立的 Attention 模块和分类头
         self.semantic_attention = Attention(args.dim_node)
@@ -134,15 +113,22 @@ class MultiTaskBrepNet(pl.LightningModule):
 
         self.instance_attention = Attention(args.dim_node)
         self.instance_classifier = NonLinearClassifier(args.dim_node, self.num_instance_classes, args.dropout)
-
+        self.criterion = nn.CrossEntropyLoss()
         # 用于存储验证和测试时的预测与标签
         self.semantic_preds = []
         self.semantic_labels = []
         self.instance_preds = []
         self.instance_labels = []
 
+        # 标志位，确保验证信息只打印一次，避免刷屏
+        self.validation_printed = False
+
+
+
+
     def forward(self, batch):
         """定义模型的核心前向传播逻辑"""
+
         # 1. 特征编码
         shared_features, semantic_features, instance_features, graph_rep = self.brep_encoder(batch)
 
@@ -152,7 +138,7 @@ class MultiTaskBrepNet(pl.LightningModule):
         semantic_nodes = semantic_features[:, 1:, :]
         instance_nodes = instance_features[:, 1:, :]
 
-        fused_semantic_nodes, fused_instance_nodes = self.gating_network(shared_nodes, semantic_nodes, instance_nodes)
+        fused_semantic_nodes, fused_instance_nodes = self.attention_fusion(shared_nodes, semantic_nodes, instance_nodes)
 
         # 3. 准备用于 Attention 的特征
         padding_mask = batch["padding_mask"]
@@ -161,6 +147,15 @@ class MultiTaskBrepNet(pl.LightningModule):
 
         # 提取有效的节点特征（去除padding部分）
         node_pos = torch.where(padding_mask == False)
+
+        # 检查 node_pos 是否为空，如果为空则提前返回，避免后续索引空张量
+        if node_pos[0].numel() == 0:
+            # 返回空的logits，让损失函数处理空批次的情况
+            return torch.empty(0, self.num_semantic_classes, device=batch["node_data"].device), torch.empty(0,
+                                                                                                            self.num_instance_classes,
+                                                                                                            device=
+                                                                                                            batch[
+                                                                                                                "node_data"].device)
 
         # 语义任务
         semantic_z_nodes = fused_semantic_nodes[node_pos]
@@ -174,33 +169,55 @@ class MultiTaskBrepNet(pl.LightningModule):
         instance_z = self.instance_attention([instance_z_nodes, instance_graph_rep])
         instance_logits = self.instance_classifier(instance_z)
 
-        return semantic_logits, instance_logits
+        return semantic_logits, instance_logits, semantic_nodes, instance_nodes
 
     def training_step(self, batch, batch_idx):
         self.train()  # 确保所有模块都处于训练模式
         torch.cuda.empty_cache()
 
-        semantic_logits, instance_logits = self.forward(batch)
+        # 【修改】接收新增的原始特征张量
+        semantic_logits, instance_logits, semantic_nodes, instance_nodes = self.forward(batch)
 
-        # 提取标签 (假设 collator 已将 instance_label 添加到 batch 中)
+        # 如果logits为空（因为空批次），则返回None让Lightning跳过该步骤
+        if semantic_logits.numel() == 0:
+            return None
+
         semantic_labels = batch["label_feature"].long()
         instance_labels = batch["instance_label"].long()
 
-        # 转换为 one-hot 格式以适应损失函数
-        semantic_labels_onehot = F.one_hot(semantic_labels, self.num_semantic_classes)
-        instance_labels_onehot = F.one_hot(instance_labels, self.num_instance_classes)
+        # 直接使用原始的 logits 和整数标签
+        loss_semantic = self.criterion(semantic_logits, semantic_labels)
+        loss_instance = self.criterion(instance_logits, instance_labels)
 
-        # 分别计算两个任务的损失
-        loss_semantic = CrossEntropyLoss(semantic_labels_onehot, semantic_logits)
-        loss_instance = CrossEntropyLoss(instance_labels_onehot, instance_logits)
+        # 【新增】计算正交性正则化损失
+        loss_ortho = 0.0
+        # 提取padding_mask以仅对有效节点计算损失
+        padding_mask = batch["padding_mask"]
+        valid_nodes_mask = ~padding_mask
 
-        # 4. 应用几何平均损失
-        total_loss = torch.sqrt(loss_semantic * loss_instance + 1e-6)  # 加 epsilon 防止梯度为0
+        # 确保批次中存在有效节点
+        if valid_nodes_mask.any():
+            semantic_features_valid = semantic_nodes[valid_nodes_mask]
+            instance_features_valid = instance_nodes[valid_nodes_mask]
+
+            # 1. L2标准化特征向量
+            semantic_features_norm = F.normalize(semantic_features_valid, p=2, dim=1)
+            instance_features_norm = F.normalize(instance_features_valid, p=2, dim=1)
+
+            # 2. 计算余弦相似度（即标准化后向量的点积）的平方的均值
+            # 目标是让余弦相似度趋近于0
+            cos_sim = (semantic_features_norm * instance_features_norm).sum(dim=1)
+            loss_ortho = torch.mean(cos_sim ** 2)
+
+        # 【修改】应用几何平均损失并加入正交正则化项
+        main_loss = torch.sqrt(loss_semantic * loss_instance + 1e-6)
+        total_loss = main_loss + self.ortho_loss_weight * loss_ortho
 
         # 日志记录
         self.log("train_loss", total_loss, on_step=False, on_epoch=True, prog_bar=True)
         self.log("train_loss_semantic", loss_semantic, on_step=False, on_epoch=True)
         self.log("train_loss_instance", loss_instance, on_step=False, on_epoch=True)
+        self.log("train_loss_ortho", loss_ortho, on_step=False, on_epoch=True)
 
         return total_loss
 
@@ -208,16 +225,15 @@ class MultiTaskBrepNet(pl.LightningModule):
         self.eval()  # 确保所有模块都处于评估模式
         torch.cuda.empty_cache()
 
-        semantic_logits, instance_logits = self.forward(batch)
+        semantic_logits, instance_logits, _, _ = self.forward(batch)
+
+        if semantic_logits.numel() == 0:
+            return None
 
         semantic_labels = batch["label_feature"].long()
         instance_labels = batch["instance_label"].long()
-
-        semantic_labels_onehot = F.one_hot(semantic_labels, self.num_semantic_classes)
-        instance_labels_onehot = F.one_hot(instance_labels, self.num_instance_classes)
-
-        loss_semantic = CrossEntropyLoss(semantic_labels_onehot, semantic_logits)
-        loss_instance = CrossEntropyLoss(instance_labels_onehot, instance_logits)
+        loss_semantic = self.criterion(semantic_logits, semantic_labels)
+        loss_instance = self.criterion(instance_logits, instance_labels)
 
         total_loss = torch.sqrt(loss_semantic * loss_instance + 1e-6)
 
@@ -235,12 +251,16 @@ class MultiTaskBrepNet(pl.LightningModule):
         return total_loss
 
     def validation_epoch_end(self, val_step_outputs):
+        # 如果没有有效的step输出，则直接返回
+        if not self.semantic_preds:
+            return
+
         # 语义分割指标
         preds_np = torch.cat(self.semantic_preds).numpy()
         labels_np = torch.cat(self.semantic_labels).numpy()
         self.semantic_preds.clear()
         self.semantic_labels.clear()
-        semantic_acc = np.mean((preds_np == labels_np).astype(np.int))
+        semantic_acc = np.mean((preds_np == labels_np).astype(int))
         self.log("semantic_accuracy", semantic_acc)
 
         # 实例分割指标
@@ -248,14 +268,17 @@ class MultiTaskBrepNet(pl.LightningModule):
         labels_np = torch.cat(self.instance_labels).numpy()
         self.instance_preds.clear()
         self.instance_labels.clear()
-        instance_acc = np.mean((preds_np == labels_np).astype(np.int))
+        instance_acc = np.mean((preds_np == labels_np).astype(int))
         self.log("instance_accuracy", instance_acc)
 
     # test_step 和 test_epoch_end 可以仿照 validation_step 和 validation_epoch_end 来实现
     def test_step(self, batch, batch_idx):
         # 与 validation_step 逻辑类似
         self.eval()
-        semantic_logits, instance_logits = self.forward(batch)
+        semantic_logits, instance_logits, _, _ = self.forward(batch)
+
+        if semantic_logits.numel() == 0:
+            return
 
         semantic_labels = batch["label_feature"].long()
         instance_labels = batch["instance_label"].long()
@@ -270,13 +293,17 @@ class MultiTaskBrepNet(pl.LightningModule):
         self.instance_labels.append(instance_labels.cpu())
 
     def test_epoch_end(self, outputs):
+        if not self.semantic_preds:
+            print("--- Test Results: No data processed ---")
+            return
+
         print("--- Test Results ---")
         # 语义分割指标
         preds_np = torch.cat(self.semantic_preds).numpy()
         labels_np = torch.cat(self.semantic_labels).numpy()
         self.semantic_preds.clear()
         self.semantic_labels.clear()
-        semantic_acc = np.mean((preds_np == labels_np).astype(np.int))
+        semantic_acc = np.mean((preds_np == labels_np).astype(int))
         self.log("test_semantic_accuracy", semantic_acc)
         print(f"Semantic Segmentation Accuracy: {semantic_acc:.4f}")
 
@@ -285,7 +312,7 @@ class MultiTaskBrepNet(pl.LightningModule):
         labels_np = torch.cat(self.instance_labels).numpy()
         self.instance_preds.clear()
         self.instance_labels.clear()
-        instance_acc = np.mean((preds_np == labels_np).astype(np.int))
+        instance_acc = np.mean((preds_np == labels_np).astype(int))
         self.log("test_instance_accuracy", instance_acc)
         print(f"Instance Segmentation Accuracy: {instance_acc:.4f}")
 
